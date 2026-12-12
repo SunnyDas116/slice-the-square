@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slice</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  :root { color-scheme: dark; --bg: #111; --fg: #fff; box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  #hint { position: fixed; left: 0; right: 0; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); text-align: center;
+    color: var(--fg); opacity: .35; font: 14px system-ui, sans-serif; transition: opacity 1s; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hint">just.. slice it</div>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const hint = document.getElementById('hint');
+
+const SPLIT = 7;
+const MAX_CUTS = 9;
+
+let width, height, size;
+let cuts = [];
+let trail = [];
+let start = null;
+let last = null;
+let dragging = false;
+let wasInside = false;
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  width = innerWidth;
+  height = innerHeight;
+  canvas.width = width * ratio;
+  canvas.height = height * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  size = Math.min(width, height) * 0.4;
+}
+resize();
+addEventListener('resize', resize);
+
+function isInside(p) {
+  return Math.abs(p.x - width / 2) <= size / 2 && Math.abs(p.y - height / 2) <= size / 2;
+}
+
+function crossesSquare(a, b) {
+  const left = width / 2 - size / 2;
+  const right = width / 2 + size / 2;
+  const top = height / 2 - size / 2;
+  const bottom = height / 2 + size / 2;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let enter = 0;
+  let exit = 1;
+  const checks = [
+    [-dx, a.x - left],
+    [dx, right - a.x],
+    [-dy, a.y - top],
+    [dy, bottom - a.y]
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return false;
+      continue;
+    }
+    const t = q / p;
+    if (p < 0) {
+      if (t > exit) return false;
+      if (t > enter) enter = t;
+    } else {
+      if (t < enter) return false;
+      if (t < exit) exit = t;
+    }
+  }
+  return true;
+}
+
+function addCut(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const length = Math.hypot(dx, dy);
+  if (length < 25 || !crossesSquare(a, b)) return;
+
+  cuts.push({
+    point: a,
+    normal: { x: -dy / length, y: dx / length },
+    time: performance.now(),
+    duration: 600 + Math.random() * 350
+  });
+  if (cuts.length > MAX_CUTS) cuts.shift();
+
+  playSound();
+  hint.style.opacity = 0;
+}
+
+let audio, master, reverb, noise;
+let note = 4;
+const scale = [0, 2, 4, 7, 9];
+
+function startAudio() {
+  if (audio) {
+    if (audio.state === 'suspended') audio.resume();
+    return;
+  }
+  audio = new (window.AudioContext || window.webkitAudioContext)();
+
+  const compressor = audio.createDynamicsCompressor();
+  compressor.connect(audio.destination);
+
+  master = audio.createGain();
+  master.gain.value = 0.5;
+  master.connect(compressor);
+
+  const length = audio.sampleRate * 2;
+  const impulse = audio.createBuffer(2, length, audio.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const data = impulse.getChannelData(c);
+    for (let i = 0; i < length; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 3);
+    }
+  }
+  reverb = audio.createConvolver();
+  reverb.buffer = impulse;
+  const wet = audio.createGain();
+  wet.gain.value = 0.45;
+  reverb.connect(wet);
+  wet.connect(compressor);
+
+  noise = audio.createBuffer(1, audio.sampleRate * 0.15, audio.sampleRate);
+  const noiseData = noise.getChannelData(0);
+  for (let i = 0; i < noiseData.length; i++) {
+    noiseData[i] = Math.random() * 2 - 1;
+  }
+}
+
+function playSound() {
+  if (!audio) return;
+  const now = audio.currentTime;
+
+  const jumps = [1, 2, -1, 3, -2, 1];
+  note += jumps[Math.floor(Math.random() * jumps.length)];
+  note = Math.max(0, Math.min(14, note));
+  if (note === 0 || note === 14) note = 6;
+
+  const semitones = scale[note % 5] + 12 * Math.floor(note / 5);
+  const pitch = 261.63 * Math.pow(2, semitones / 12);
+
+  const bellParts = [
+    { ratio: 1, volume: 1, decay: 2.6 },
+    { ratio: 2.76, volume: 0.35, decay: 1.4 },
+    { ratio: 5.4, volume: 0.18, decay: 0.7 },
+    { ratio: 8.9, volume: 0.07, decay: 0.35 }
+  ];
+
+  for (const part of bellParts) {
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    osc.frequency.value = pitch * part.ratio;
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(0.3 * part.volume, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + part.decay);
+    osc.connect(gain);
+    gain.connect(master);
+    gain.connect(reverb);
+    osc.start(now);
+    osc.stop(now + part.decay + 0.05);
+  }
+
+  const swish = audio.createBufferSource();
+  swish.buffer = noise;
+  const filter = audio.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.Q.value = 1.2;
+  filter.frequency.setValueAtTime(2500, now);
+  filter.frequency.exponentialRampToValueAtTime(9000, now + 0.12);
+  const swishGain = audio.createGain();
+  swishGain.gain.setValueAtTime(0.18, now);
+  swishGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+  swish.connect(filter);
+  filter.connect(swishGain);
+  swishGain.connect(master);
+  swish.start(now);
+}
+
+function sliceShape(shape, cut, side) {
+  const result = [];
+  for (let i = 0; i < shape.length; i++) {
+    const a = shape[i];
+    const b = shape[(i + 1) % shape.length];
+    const da = side * ((a.x - cut.point.x) * cut.normal.x + (a.y - cut.point.y) * cut.normal.y);
+    const db = side * ((b.x - cut.point.x) * cut.normal.x + (b.y - cut.point.y) * cut.normal.y);
+    if (da >= 0) result.push(a);
+    if ((da >= 0) !== (db >= 0)) {
+      const t = da / (da - db);
+      result.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return result;
+}
+
+function shapeArea(shape) {
+  let sum = 0;
+  for (let i = 0; i < shape.length; i++) {
+    const a = shape[i];
+    const b = shape[(i + 1) % shape.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) / 2;
+}
+
+function draw(now) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, width, height);
+
+  cuts = cuts.filter(cut => now - cut.time < cut.duration);
+
+  const left = width / 2 - size / 2;
+  const top = height / 2 - size / 2;
+  let pieces = [{
+    shape: [
+      { x: left, y: top },
+      { x: left + size, y: top },
+      { x: left + size, y: top + size },
+      { x: left, y: top + size }
+    ],
+    x: 0,
+    y: 0
+  }];
+
+  for (const cut of cuts) {
+    const progress = Math.min(1, (now - cut.time) / cut.duration);
+    const opening = Math.min(1, (now - cut.time) / 40);
+    const gap = SPLIT * opening * Math.pow(1 - progress, 2);
+    const next = [];
+    for (const piece of pieces) {
+      for (const side of [1, -1]) {
+        const shape = sliceShape(piece.shape, cut, side);
+        if (shape.length < 3 || shapeArea(shape) <= 0.5) continue;
+        next.push({
+          shape: shape,
+          x: piece.x + side * cut.normal.x * gap,
+          y: piece.y + side * cut.normal.y * gap
+        });
+      }
+    }
+    pieces = next;
+  }
+
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1;
+  ctx.lineJoin = 'round';
+  for (const piece of pieces) {
+    ctx.beginPath();
+    piece.shape.forEach((p, i) => {
+      if (i === 0) ctx.moveTo(p.x + piece.x, p.y + piece.y);
+      else ctx.lineTo(p.x + piece.x, p.y + piece.y);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  trail = trail.filter(p => now - p.time < 180);
+  ctx.lineWidth = 2;
+  for (let i = 1; i < trail.length; i++) {
+    const fade = 1 - (now - trail[i].time) / 180;
+    ctx.strokeStyle = 'rgba(255,255,255,' + 0.5 * fade + ')';
+    ctx.beginPath();
+    ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+    ctx.lineTo(trail[i].x, trail[i].y);
+    ctx.stroke();
+  }
+
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+canvas.addEventListener('pointerdown', e => {
+  startAudio();
+  canvas.setPointerCapture(e.pointerId);
+  dragging = true;
+  start = { x: e.clientX, y: e.clientY };
+  last = start;
+  wasInside = isInside(start);
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const point = { x: e.clientX, y: e.clientY };
+  last = point;
+  trail.push({ x: point.x, y: point.y, time: performance.now() });
+
+  const nowInside = isInside(point);
+  if (wasInside && !nowInside) {
+    addCut(start, point);
+    start = point;
+  } else if (!nowInside) {
+    start = point;
+  }
+  wasInside = nowInside;
+});
+
+canvas.addEventListener('pointerup', () => {
+  if (dragging && wasInside) addCut(start, last);
+  dragging = false;
+  wasInside = false;
+});
+
+canvas.addEventListener('pointercancel', () => {
+  dragging = false;
+  wasInside = false;
+});
+</script>
+</body>
+</html>
